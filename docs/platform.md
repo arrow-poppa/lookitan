@@ -14,6 +14,9 @@ Read before changing `src-tauri/src/platform/`, `gamepad.rs` or the KWin script.
   - Linux has no such tracker; the user checked that videos stay visible there.
 - **KDE Wayland:**
   - The cursor comes from the KWin script over D-Bus (`app.lookitan.Lookitan` `/Cursor`).
+  - Loading the relay (`kwin::load_relay`, 2026-12-05): KWin's `unloadScript` only queues the deletion and `loadScript` returns -1 while the name is still listed, so Lookitan waits for `isScriptLoaded` to turn false first. A new script's id is the length of KWin's list, so it can repeat the id of a script still loaded; its `/Scripting/Script<id>` object then fails to register and `run` on that path reached the other script, leaving the relay unstarted until KWin was restarted. The relay is started with `Scripting.start` (runs every loaded script not yet running), never by id. When a lookup gets no cursor report in 1.5 s, `cursor_position` reloads the relay once and waits again (`kwin::reload_and_wait`), which also covers KWin restarted under a running Lookitan. The D-Bus connection is kept even when the first load fails.
+  - The script (`resources/kwin/lookitan-cursor.js`) sends one report at a time: with a call unanswered (Lookitan closed or stuck; KWin calls back only on a reply) it retries every 2 s at the idle rate instead of every tick.
+  - Restarting KWin on Wayland ends every app; `systemctl --user restart plasma-kwin_wayland` starts a KWin that picks the nested Wayland backend (the user's session of 2026-12-05). Log out and back in instead.
   - Capture uses `org.kde.KWin.ScreenShot2.CaptureArea`, which is authorized only when Lookitan runs from the installed `.desktop` entry.
   - The windows run under XWayland.
   - On Wayland, the global shortcut is a system shortcut that runs `lookitan --scan`.

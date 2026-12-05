@@ -20,6 +20,10 @@ var active = false;
 var windowDirty = true;
 var lastSent = 0;
 var HEARTBEAT_MS = 1000;
+// KWin calls back only on a reply. Without one (Lookitan closed or stuck), retry this often
+// instead of every tick, so a relay left behind does not flood the bus and the journal.
+var RETRY_MS = 2000;
+var waitingSince = 0;
 
 var pump = new QTimer();
 pump.interval = IDLE_MS;
@@ -59,9 +63,17 @@ pump.timeout.connect(function () {
         if (key === last && !windowDirty && !active && now - lastSent < HEARTBEAT_MS) {
             return;
         }
+        if (waitingSince) {
+            if (now - waitingSince < RETRY_MS) {
+                return;
+            }
+            setActive(false);
+        }
+        waitingSince = now;
         snap.sentAt = now;
         callDBus(SERVICE, OBJECT, IFACE, "Update", JSON.stringify(snap),
                  function (wantFast) {
+                     waitingSince = 0;
                      last = key;
                      windowDirty = false;
                      lastSent = now;

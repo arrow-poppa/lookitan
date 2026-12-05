@@ -109,6 +109,11 @@ pub fn cursor_position(app: &AppHandle) -> Result<(f64, f64)> {
         if let Some(p) = kwin::wait_for_cursor(std::time::Duration::from_millis(1500)) {
             return Ok(p);
         }
+        // No report: KWin restarted under Lookitan or never started the relay. Load it again.
+        log::warn!("no cursor report from KWin; reloading the relay");
+        if let Some(p) = kwin::reload_and_wait(std::time::Duration::from_millis(1500)) {
+            return Ok(p);
+        }
         return Err(anyhow!("Não foi possível obter o cursor pelo KWin. Reinicie o Lookitan pela entrada instalada no menu e confira o serviço de script do KDE."));
     }
     let p = app.cursor_position().map_err(|e| anyhow!("cursor position: {e}"))?;

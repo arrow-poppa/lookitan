@@ -43,6 +43,8 @@ static LATEST: Mutex<Option<(Report, Instant)>> = Mutex::new(None);
 static LATEST_CHANGED: Condvar = Condvar::new();
 static TRACK_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 static CONNECTION: OnceLock<zbus::blocking::Connection> = OnceLock::new();
+static SCRIPT_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+static RELOADING: Mutex<()> = Mutex::new(());
 
 struct CursorSink;
 
@@ -100,54 +102,68 @@ pub fn start(data_dir: &std::path::Path) -> Result<()> {
     let script_path = data_dir.join("lookitan-cursor.js");
     std::fs::create_dir_all(data_dir)?;
     std::fs::write(&script_path, SCRIPT)?;
+    // Kept even when the first load fails, so a lookup can load the relay later.
+    let conn = CONNECTION.get_or_init(|| conn);
+    let _ = SCRIPT_PATH.set(script_path);
+    load_relay(conn)
+}
 
-    // A previous run may have left the script loaded.
-    let _ = conn.call_method(
-        Some("org.kde.KWin"),
-        "/Scripting",
-        Some("org.kde.kwin.Scripting"),
-        "unloadScript",
-        &(SCRIPT_NAME,),
-    );
-    let reply = conn.call_method(
-        Some("org.kde.KWin"),
-        "/Scripting",
-        Some("org.kde.kwin.Scripting"),
-        "loadScript",
-        &(script_path.to_string_lossy().to_string(), SCRIPT_NAME),
-    )?;
+/// Loads the relay again when it stopped reporting: KWin was restarted under Lookitan, or a
+/// load left the script unstarted. Returns whether a fresh cursor report then arrived.
+pub fn reload_and_wait(timeout: Duration) -> Option<(f64, f64)> {
+    let conn = CONNECTION.get()?;
+    {
+        let _one_at_a_time = RELOADING.lock();
+        if let Err(e) = load_relay(conn) {
+            log::warn!("KWin cursor relay could not be reloaded: {e:#}");
+            return None;
+        }
+    }
+    wait_for_cursor(timeout)
+}
+
+fn scripting<B>(conn: &zbus::blocking::Connection, method: &str, body: &B) -> zbus::Result<zbus::Message>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    conn.call_method(Some("org.kde.KWin"), "/Scripting", Some("org.kde.kwin.Scripting"), method, body)
+}
+
+/// KWin's Scripting (kwin/src/scripting/scripting.cpp, Plasma 6) has two traps:
+///  * `unloadScript` only queues the script's deletion (`deleteLater`), and `loadScript` returns
+///    -1 while a script of that name is still listed, so the old copy must be gone first;
+///  * a new script's id is the length of the list, so after another script was unloaded it can
+///    get the number of one still loaded. Its D-Bus object `/Scripting/Script<id>` then fails to
+///    register, and `run` on that path reaches the other script, which is already running: the
+///    relay never starts and only restarting KWin brought the cursor back (user's report,
+///    2026-12-05). `Scripting.start` runs every loaded script that is not running, by object.
+fn load_relay(conn: &zbus::blocking::Connection) -> Result<()> {
+    let path = SCRIPT_PATH.get().ok_or_else(|| anyhow!("relay script not written"))?;
+    let _ = scripting(conn, "unloadScript", &(SCRIPT_NAME,));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let loaded: bool = scripting(conn, "isScriptLoaded", &(SCRIPT_NAME,))?.body().deserialize()?;
+        if !loaded {
+            break;
+        }
+        if Instant::now() >= deadline {
+            bail!("KWin kept the previous cursor relay loaded");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let reply = scripting(conn, "loadScript", &(path.to_string_lossy().to_string(), SCRIPT_NAME))?;
     let id: i32 = reply.body().deserialize()?;
     if id < 0 {
         bail!("KWin refused to load the cursor relay script");
     }
-    // Plasma 6 exposes each script at /Scripting/Script<id>; older builds used /<id>.
-    let mut started = false;
-    for path in [format!("/Scripting/Script{id}"), format!("/{id}")] {
-        if conn
-            .call_method(Some("org.kde.KWin"), path.as_str(), Some("org.kde.kwin.Script"), "run", &())
-            .is_ok()
-        {
-            started = true;
-            break;
-        }
-    }
-    if !started {
-        conn.call_method(Some("org.kde.KWin"), "/Scripting", Some("org.kde.kwin.Scripting"), "start", &())?;
-    }
+    scripting(conn, "start", &())?;
     log::info!("KWin cursor relay loaded (script id {id})");
-    let _ = CONNECTION.set(conn);
     Ok(())
 }
 
 pub fn stop() {
     if let Some(conn) = CONNECTION.get() {
-        let _ = conn.call_method(
-            Some("org.kde.KWin"),
-            "/Scripting",
-            Some("org.kde.kwin.Scripting"),
-            "unloadScript",
-            &(SCRIPT_NAME,),
-        );
+        let _ = scripting(conn, "unloadScript", &(SCRIPT_NAME,));
     }
 }
 
@@ -267,5 +283,12 @@ mod tests {
         sender.join().unwrap();
         *LATEST.lock() = None;
         assert_eq!(wait_for_cursor(Duration::from_millis(5)), None);
+    }
+
+    #[test]
+    fn a_reload_without_the_relay_connection_gives_up_at_once() {
+        let started = Instant::now();
+        assert_eq!(reload_and_wait(Duration::from_secs(5)), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
